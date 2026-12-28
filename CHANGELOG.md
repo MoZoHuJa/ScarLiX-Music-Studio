@@ -1,3 +1,18 @@
+## 0.7.1-gen0-alpha.1
+
+### Gen-0 Alpha release
+
+- Stable Windows NSIS installer build with clean-output packaging.
+- Portable Windows ZIP package for fallback installation.
+- Android companion APK build using JDK 17 and Android SDK 34.
+- Direct `esbuild` dependency and reproducible desktop test/build commands.
+- Initial validation of the desktop application startup.
+
+### Known validation items
+
+- Three existing desktop behavior tests still require follow-up work: plugin-folder path handling and microphone garbage-frame handling.
+- Physical Android pairing and MiniFuse 4/MIDI/microphone hardware validation remain to be completed.
+
 # Changelog
 
 What changed in each version of AI Music Studio. The release workflow puts the section of the released version

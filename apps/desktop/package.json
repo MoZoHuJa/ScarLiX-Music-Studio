@@ -165,5 +165,9 @@
       "releaseType": "prerelease",
       "channel": "alpha"
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MoZoHuJa/ScarLiX-Music-Studio.git"
   }
 }

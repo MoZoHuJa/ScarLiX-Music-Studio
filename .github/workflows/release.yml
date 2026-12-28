@@ -1,0 +1,388 @@
+name: Release Windows EXE
+
+on:
+  push:
+    tags:
+      - 'v*'
+    # a new version number on main releases itself: no run to start by hand, the in-app update sees it within minutes
+    branches: [main]
+    paths: ['apps/desktop/package.json']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version without the v (e.g. 0.13.1). Must match apps/desktop/package.json. Creates the tag v<version> and the release.'
+        required: true
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  # Which version, and is there something to release? (a push to main that did not change the version, or a version
+  # that already has its tag, releases nothing)
+  decide:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      go: ${{ steps.v.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then v="${{ inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then v="${GITHUB_REF_NAME#v}"
+          else v=$(node -p "require('./apps/desktop/package.json').version"); fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          go=true
+          if [[ "${{ github.ref }}" == refs/heads/* ]] && git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null 2>&1; then
+            echo "v$v is released already: nothing to do"; go=false
+          fi
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Windows Installer
+    needs: decide
+    if: needs.decide.outputs.go == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Code signing through SignPath Foundation: switched on as soon as the secret SIGNPATH_API_TOKEN and the
+      # repository variable SIGNPATH_ORGANIZATION_ID exist (Settings → Secrets and variables → Actions).
+      # Without them the installer is built and released unsigned, as before.
+      SIGNPATH_ON: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Started by hand: the version must be the one the app reports, or the in-app update breaks
+      - name: Check the version
+        shell: pwsh
+        run: |
+          $v = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
+          if ($v -ne '${{ needs.decide.outputs.version }}') { throw "Version ${{ needs.decide.outputs.version }} does not match package.json $v" }
+
+      # The release page starts with the changelog of this version (CHANGELOG.md, section "## <version>").
+      # Checked before the long build so a missing section fails within seconds.
+      - name: Release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          $ver = '${{ needs.decide.outputs.version }}'
+          $lines = Get-Content CHANGELOG.md -Encoding utf8
+          $out = New-Object System.Collections.Generic.List[string]
+          $in = $false
+          foreach ($l in $lines) {
+            if ($l -match '^## ') {
+              if ($in) { break }
+              if ($l -match ('^## ' + [regex]::Escape($ver) + '(\s|$)')) { $in = $true; continue }
+            }
+            if ($in) { $out.Add($l) }
+          }
+          $text = ($out -join "`n").Trim()
+          if (-not $text) { throw "CHANGELOG.md has no section '## $ver'. Add what changed in this version first." }
+          $static = Get-Content .github/release-notes-footer.md -Raw -Encoding utf8
+          $body = "## AI Music Studio v$ver`n`n### What's new`n`n$text`n`n$static"
+          Set-Content -Path release-notes.md -Value $body -Encoding utf8
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v3
+        with:
+          version: 9
+
+      - name: Install Node dependencies
+        run: pnpm install
+
+      - name: Type check
+        run: pnpm typecheck
+        continue-on-error: true
+
+      # ── VST plugin host (C++, JUCE): ams-plugin-host.exe goes into the installer (resources/plugin-host) ──
+      - name: Get the free VST2 headers (FST)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://git.iem.at/zmoelnig/FST.git "$env:RUNNER_TEMP/FST"
+          if ($LASTEXITCODE -ne 0) { Write-Warning "FST not available: the plugin host is built for VST3 only" }
+
+      - name: Get the ASIO SDK (Steinberg, GPL-3)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # the pinned 2.3.3 first (the newest SDK at the second address changed the ASIOInt32 type and breaks JUCE); the first download that works; the SDK folder is the one that holds common/iasiodrv.h
+          $urls = @('https://download.steinberg.net/sdk_downloads/asiosdk_2.3.3_2019-06-14.zip', 'https://www.steinberg.net/asiosdk')
+          foreach ($u in $urls) {
+            try { Invoke-WebRequest -Uri $u -OutFile "$env:RUNNER_TEMP/asiosdk.zip" -MaximumRedirection 5 -UseBasicParsing; Expand-Archive "$env:RUNNER_TEMP/asiosdk.zip" "$env:RUNNER_TEMP/asiosdk" -Force; break } catch { Write-Warning "ASIO SDK not from $u : $_" }
+          }
+          $h = Get-ChildItem "$env:RUNNER_TEMP/asiosdk" -Recurse -Filter iasiodrv.h -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($h) { "ASIO_SDK=$($h.Directory.Parent.FullName)" | Out-File -Append $env:GITHUB_ENV; Write-Host "ASIO SDK: $($h.Directory.Parent.FullName)" } else { Write-Warning "no ASIO SDK: the host is built without ASIO" }
+
+      - name: Build the plugin host (64-bit and 32-bit)
+        shell: pwsh
+        run: |
+          $fst = if (Test-Path "$env:RUNNER_TEMP/FST") { "$env:RUNNER_TEMP/FST" } else { "" }
+          cmake -S packages/plugin-host -B "$env:RUNNER_TEMP/phbuild" -DAMS_FST_DIR="$fst" -DAMS_ASIO_SDK_DIR="$env:ASIO_SDK"
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          cmake --build "$env:RUNNER_TEMP/phbuild" --config Release --target AMSPluginHost
+          if ($LASTEXITCODE -ne 0) { throw "plugin host build failed" }
+          $exe = Get-ChildItem "$env:RUNNER_TEMP/phbuild" -Recurse -Filter ams-plugin-host.exe | Select-Object -First 1
+          if (-not $exe) { throw "ams-plugin-host.exe not found" }
+          Copy-Item $exe.FullName packages/plugin-host/dist/ams-plugin-host.exe -Force
+          Get-Item packages/plugin-host/dist/ams-plugin-host.exe | Select-Object Name, Length
+          # the 32-bit host for 32-bit plugins (same program, built for x86)
+          cmake -S packages/plugin-host -B "$env:RUNNER_TEMP/phbuild32" -A Win32 -DAMS_FST_DIR="$fst" -DAMS_ASIO_SDK_DIR="$env:ASIO_SDK"
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure (32-bit) failed" }
+          cmake --build "$env:RUNNER_TEMP/phbuild32" --config Release --target AMSPluginHost
+          if ($LASTEXITCODE -ne 0) { throw "32-bit plugin host build failed" }
+          $exe32 = Get-ChildItem "$env:RUNNER_TEMP/phbuild32" -Recurse -Filter ams-plugin-host.exe | Select-Object -First 1
+          if (-not $exe32) { throw "32-bit ams-plugin-host.exe not found" }
+          Copy-Item $exe32.FullName packages/plugin-host/dist/ams-plugin-host32.exe -Force
+          Get-Item packages/plugin-host/dist/ams-plugin-host32.exe | Select-Object Name, Length
+
+      - name: Build Electron app + NSIS installer
+        run: pnpm build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: List dist
+        run: Get-ChildItem dist -Recurse | Select-Object FullName
+        shell: pwsh
+
+      - name: Upload the unsigned installer for signing
+        id: unsigned
+        if: env.SIGNPATH_ON == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign the installer (SignPath Foundation)
+        if: env.SIGNPATH_ON == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'ai-music-studio' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: dist/signed
+
+      # The updater checks the installer against the checksum in latest.yml: after signing the file changed,
+      # so latest.yml gets the new checksum and size. The old blockmap no longer fits and is left out
+      # (the updater then downloads the whole installer, which is fine).
+      - name: Use the signed installer and update latest.yml
+        if: env.SIGNPATH_ON == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem dist/signed -Recurse -Filter *.exe | Select-Object -First 1
+          if (-not $signed) { throw "SignPath returned no .exe" }
+          $exe = Get-Item (Join-Path dist $signed.Name)
+          Copy-Item $signed.FullName $exe.FullName -Force
+          Remove-Item dist/*.blockmap -ErrorAction SilentlyContinue
+          $sig = Get-AuthenticodeSignature $exe.FullName
+          Write-Host "Signature: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "The installer is not validly signed: $($sig.Status)" }
+          $bytes = [IO.File]::ReadAllBytes($exe.FullName)
+          $sha = [Convert]::ToBase64String([Security.Cryptography.SHA512]::Create().ComputeHash($bytes))
+          $y = Get-Content dist/latest.yml -Raw
+          $y = [regex]::Replace($y, '(?m)^(\s*sha512:\s*).*$', "`${1}$sha")
+          $y = [regex]::Replace($y, '(?m)^(\s*size:\s*).*$', "`${1}$($bytes.Length)")
+          Set-Content dist/latest.yml $y -NoNewline -Encoding utf8
+          Get-Content dist/latest.yml
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIMusicStudio-Windows
+          path: |
+            dist/*.exe
+            dist/latest.yml
+          retention-days: 30
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          # a run started by hand or by a new version on main creates the tag on the commit it built
+          tag_name: ${{ format('v{0}', needs.decide.outputs.version) }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            dist/*.exe
+            dist/*.exe.blockmap
+            dist/latest.yml
+          draft: false
+          prerelease: false
+          make_latest: true
+          body_path: release-notes.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ── Linux AppImage: attached to the same release as the Windows installer ─────────────────────
+  # Runs after the Windows job: the release (with the changelog notes the owner's rule requires)
+  # exists by then, and this job only adds the Linux files (AppImage and latest-linux.yml for the updater) to it.
+  build-linux:
+    name: Linux AppImage
+    needs: [decide, build-windows]
+    if: needs.decide.outputs.go == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v3
+        with:
+          version: 9
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libfreetype-dev libfontconfig1-dev libx11-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev libasound2-dev libgl1-mesa-dev
+
+      - name: Get the free VST2 headers (FST)
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://git.iem.at/zmoelnig/FST.git "$RUNNER_TEMP/FST" || echo "FST not available: the plugin host is built for VST3 only"
+
+      - name: Build the plugin host
+        run: |
+          FST=""
+          [ -d "$RUNNER_TEMP/FST" ] && FST="$RUNNER_TEMP/FST"
+          cmake -S packages/plugin-host -B phbuild -G Ninja -DCMAKE_BUILD_TYPE=Release -DAMS_FST_DIR="$FST"
+          cmake --build phbuild -j4
+          cp "phbuild/AMSPluginHost_artefacts/Release/ams-plugin-host" packages/plugin-host/dist/ams-plugin-host
+
+      - name: Install Node dependencies
+        run: pnpm install
+
+      - name: Check the version
+        run: |
+          v=$(node -p "require('./apps/desktop/package.json').version")
+          if [ "$v" != "${{ needs.decide.outputs.version }}" ]; then echo "version ${{ needs.decide.outputs.version }} does not match package.json $v"; exit 1; fi
+
+      - name: Build the AppImage
+        # electron-builder fetches its AppImage tool from GitHub, which now and then answers with a
+        # download error (status 618): try again a few times before the job fails
+        run: |
+          for i in 1 2 3 4; do
+            pnpm --filter desktop build:linux && exit 0
+            echo "build attempt $i failed, trying again in $((i * 20)) s"; sleep $((i * 20))
+          done
+          exit 1
+
+      - name: Add the AppImage to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ format('v{0}', needs.decide.outputs.version) }}
+          # latest-linux.yml is what the in-app updater of the AppImage reads (like latest.yml on Windows)
+          files: |
+            dist/*.AppImage
+            dist/latest-linux.yml
+          draft: false
+          prerelease: false
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # The Mac installers (.pkg with an install window, .dmg): UNSIGNED, Apple Silicon only. They are attached to the same
+  # release as the Windows and Linux files. A failure here never stops the Windows / Linux release (continue-on-error).
+  # There is no in-app update on the Mac while the app is unsigned: people download the new .pkg from the release page.
+  build-mac:
+    name: macOS installer (unsigned)
+    needs: [decide, build-windows]
+    if: needs.decide.outputs.go == 'true'
+    runs-on: macos-15
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: pnpm/action-setup@v3
+        with:
+          version: 9
+
+      - run: pnpm install
+
+      # The VST3 plugin host (C++, JUCE). The app also works without it, so a failure here is only reported.
+      - name: Plugin host
+        continue-on-error: true
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+        run: |
+          (
+            set -e
+            cmake -S packages/plugin-host -B phbuild -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+            cmake --build phbuild --config Release --target AMSPluginHost -j3
+          ) > ph.log 2>&1 || { grep -E "error|Error" ph.log | head -8 | while read -r l; do echo "::error::$l"; done; exit 1; }
+          f=$(find phbuild -type f -perm +111 -name 'ams-plugin-host' | head -1)
+          if [ -z "$f" ]; then echo "::error::plugin host binary not found"; exit 1; fi
+          mkdir -p packages/plugin-host/dist
+          cp "$f" packages/plugin-host/dist/ams-plugin-host
+          echo "::notice::plugin host built from $f"
+
+      - name: Build the app
+        working-directory: apps/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          pnpm exec electron-vite build
+          pnpm exec electron-builder --mac dir --arm64 --publish never -c.mac.identity=null -c.mac.icon=resources/icon.png
+
+      # Without a developer account the app cannot be signed properly: an ad-hoc signature lets it start on Apple
+      # chips after "right-click → Open" (macOS asks once).
+      - name: Ad-hoc sign
+        run: |
+          APP="dist/mac-arm64/AI Music Studio.app"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep "$APP"
+          ditto -c -k --keepParent "$APP" AIMusicStudio-mac-arm64.zip
+
+      # The installers: a .pkg (a window that walks through Welcome, Licence, Destination, Install and Done, like the
+      # Windows installer) and a .dmg (drag the app to Applications). Both are made from the signed app above.
+      - name: Installers (pkg and dmg)
+        working-directory: apps/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          cp ../../LICENSE installer-mac/license.txt
+          pnpm exec electron-builder --prepackaged "../../dist/mac-arm64/AI Music Studio.app" --mac pkg dmg --arm64 --publish never \
+            -c.directories.buildResources=installer-mac -c.mac.identity=null -c.mac.icon=resources/icon.png \
+            -c.pkg.license=license.txt -c.pkg.welcome=welcome.html -c.pkg.conclusion=conclusion.html \
+            -c.pkg.installLocation=/Applications -c.pkg.isRelocatable=false -c.pkg.allowAnywhere=false \
+            -c.artifactName='AIMusicStudio-${version}-mac-arm64.${ext}'
+          ls -la ../../dist
+
+      # the zip is what the Mac app downloads for its own update (the built-in updater refuses unsigned apps)
+      - name: Name the Mac zip
+        run: mv AIMusicStudio-mac-arm64.zip "AIMusicStudio-${{ needs.decide.outputs.version }}-mac-arm64.zip"
+
+      - name: Add the Mac installers to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ format('v{0}', needs.decide.outputs.version) }}
+          files: |
+            dist/*.pkg
+            dist/*.dmg
+            AIMusicStudio-*-mac-arm64.zip
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

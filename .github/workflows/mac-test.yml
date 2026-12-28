@@ -1,0 +1,136 @@
+name: Mac test build (Apple Silicon)
+
+# Started by hand (Actions → "Mac test build" → Run workflow). It makes an UNSIGNED test build for Macs with an Apple
+# chip (M1 to M4) and attaches it to the run as a download ("AIMusicStudio-mac-arm64", kept for 14 days). Nothing is
+# released and the in-app update does not see it. Based on the test build of a fork (wiliam635, mac-build branch).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: pnpm/action-setup@v3
+        with:
+          version: 9
+
+      - run: pnpm install
+
+      # The VST3 plugin host (C++, JUCE). The app also works without it, so a failure here is only reported.
+      - name: Plugin host
+        continue-on-error: true
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+        run: |
+          (
+            set -e
+            cmake -S packages/plugin-host -B phbuild -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+            cmake --build phbuild --config Release --target AMSPluginHost -j3
+          ) > ph.log 2>&1 || { grep -E "error|Error" ph.log | head -8 | while read -r l; do echo "::error::$l"; done; exit 1; }
+          f=$(find phbuild -type f -perm +111 -name 'ams-plugin-host' | head -1)
+          if [ -z "$f" ]; then echo "::error::plugin host binary not found"; exit 1; fi
+          mkdir -p packages/plugin-host/dist
+          cp "$f" packages/plugin-host/dist/ams-plugin-host
+          echo "::notice::plugin host built from $f"
+
+      - name: Build the app
+        working-directory: apps/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          pnpm exec electron-vite build
+          pnpm exec electron-builder --mac dir --arm64 --publish never -c.mac.identity=null -c.mac.icon=resources/icon.png
+
+      # Without a developer account the app cannot be signed properly: an ad-hoc signature lets it start on Apple
+      # chips after "right-click → Open" (macOS asks once).
+      - name: Ad-hoc sign
+        run: |
+          APP="dist/mac-arm64/AI Music Studio.app"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep "$APP"
+          ditto -c -k --keepParent "$APP" AIMusicStudio-mac-arm64.zip
+
+      # The installers: a .pkg (a window that walks through Welcome, Licence, Destination, Install and Done, like the
+      # Windows installer) and a .dmg (drag the app to Applications). Both are made from the signed app above.
+      - name: Installers (pkg and dmg)
+        working-directory: apps/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          cp ../../LICENSE installer-mac/license.txt
+          pnpm exec electron-builder --prepackaged "../../dist/mac-arm64/AI Music Studio.app" --mac pkg dmg --arm64 --publish never \
+            -c.directories.buildResources=installer-mac -c.mac.identity=null -c.mac.icon=resources/icon.png \
+            -c.pkg.license=license.txt -c.pkg.welcome=welcome.html -c.pkg.conclusion=conclusion.html \
+            -c.pkg.installLocation=/Applications -c.pkg.isRelocatable=false -c.pkg.allowAnywhere=false \
+            -c.artifactName='AIMusicStudio-${version}-mac-arm64.${ext}'
+          ls -la ../../dist
+
+      # A real Mac (the GitHub runner): install the .pkg like a user would, start the app and look whether it stays
+      # up. The screenshot and the app log are attached to the run.
+      - name: Smoke test (install, start, screenshot)
+        run: |
+          set -x
+          sudo installer -pkg dist/AIMusicStudio-*-mac-arm64.pkg -target / -verbose 2>&1 | tail -15
+          test -d "/Applications/AI Music Studio.app"
+          codesign --verify --deep "/Applications/AI Music Studio.app" || echo "::warning::signature check failed"
+          open -a "/Applications/AI Music Studio.app"
+          sleep 50
+          mkdir -p smoke
+          screencapture -x smoke/screen.png || echo "::warning::no screenshot"
+          ps aux | grep -i "AI Music Studio" | grep -v grep | head -5 > smoke/processes.txt || true
+          cat smoke/processes.txt
+          (curl -s -m 5 http://127.0.0.1:38765/health || echo "backend not answering (needs the Python engines, not an error here)") > smoke/backend.txt
+          cat smoke/backend.txt
+          cp -R ~/Library/Logs/"AI Music Studio" smoke/logs 2>/dev/null || echo "no log folder" > smoke/logs.txt
+          if ! pgrep -f "AI Music Studio.app/Contents/MacOS" > /dev/null; then echo "::error::the app is not running after 50 s"; exit 1; fi
+          echo "::notice::the app is running after the install"
+
+      # The Mac self-update swaps the app with a shell script: try it on two dummy apps (old one replaced by new one).
+      - name: Update swap test
+        working-directory: apps/desktop
+        run: |
+          pnpm exec esbuild src/main/macUpdateLogic.ts --bundle --platform=node --outfile=/tmp/ml.cjs --log-level=error
+          node -e "require('fs').writeFileSync('/tmp/swap.sh', require('/tmp/ml.cjs').swapScript())"
+          mkdir -p "/tmp/up/Old/AI Music Studio.app/Contents" "/tmp/up/new/AI Music Studio.app/Contents"
+          echo old > "/tmp/up/Old/AI Music Studio.app/Contents/v.txt"; echo new > "/tmp/up/new/AI Music Studio.app/Contents/v.txt"
+          bash /tmp/swap.sh 999999 "/tmp/up/new/AI Music Studio.app" "/tmp/up/Old/AI Music Studio.app" /tmp/up/swap.log || true
+          cat /tmp/up/swap.log
+          test "$(cat "/tmp/up/Old/AI Music Studio.app/Contents/v.txt")" = "new" || { echo "::error::the swap did not replace the app"; exit 1; }
+          ls /tmp/up/Old
+          echo "::notice::the update swap works"
+
+      # The app's own Python on the Mac (no python.org installer, no password): picked, downloaded, unpacked, a venv and pip work.
+      - name: Own Python test
+        working-directory: apps/desktop
+        run: |
+          pnpm exec esbuild src/main/macPythonLogic.ts --bundle --platform=node --outfile=/tmp/mpl.cjs --log-level=error
+          node ../../.github/scripts/mac-python-check.cjs /tmp/mpl.cjs
+          echo "::notice::the app's own Python works on the Mac"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AIMusicStudio-mac-arm64
+          path: |
+            AIMusicStudio-mac-arm64.zip
+            dist/*.pkg
+            dist/*.dmg
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-smoke-test
+          path: smoke
+          if-no-files-found: ignore
+          retention-days: 14

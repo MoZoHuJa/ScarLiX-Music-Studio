@@ -1,0 +1,251 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # Pull requests: the plugin host (C++, JUCE) takes most of the time (built twice on Windows and once on Linux).
+  # It is only built and tested when something in packages/plugin-host or this workflow changed; pushes to main and
+  # the release always build it.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    outputs:
+      host: ${{ steps.diff.outputs.host }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then echo "host=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -qE '^(packages/plugin-host/|\.github/workflows/build\.yml)'; then
+            echo "host=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "host=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-desktop:
+    name: Desktop App
+    needs: changes
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v3
+        with:
+          version: 9
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Type check
+        run: pnpm typecheck
+
+      # ── VST plugin host (C++, JUCE): ams-plugin-host.exe goes into the installer (resources/plugin-host) ──
+      - name: Get the free VST2 headers (FST)
+        if: needs.changes.outputs.host == 'true'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://git.iem.at/zmoelnig/FST.git "$env:RUNNER_TEMP/FST"
+          if ($LASTEXITCODE -ne 0) { Write-Warning "FST not available: the plugin host is built for VST3 only" }
+
+      - name: Get the ASIO SDK (Steinberg, GPL-3)
+        if: needs.changes.outputs.host == 'true'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # the pinned 2.3.3 first (the newest SDK at the second address changed the ASIOInt32 type and breaks JUCE); the first download that works; the SDK folder is the one that holds common/iasiodrv.h
+          $urls = @('https://download.steinberg.net/sdk_downloads/asiosdk_2.3.3_2019-06-14.zip', 'https://www.steinberg.net/asiosdk')
+          foreach ($u in $urls) {
+            try { Invoke-WebRequest -Uri $u -OutFile "$env:RUNNER_TEMP/asiosdk.zip" -MaximumRedirection 5 -UseBasicParsing; Expand-Archive "$env:RUNNER_TEMP/asiosdk.zip" "$env:RUNNER_TEMP/asiosdk" -Force; break } catch { Write-Warning "ASIO SDK not from $u : $_" }
+          }
+          $h = Get-ChildItem "$env:RUNNER_TEMP/asiosdk" -Recurse -Filter iasiodrv.h -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($h) { "ASIO_SDK=$($h.Directory.Parent.FullName)" | Out-File -Append $env:GITHUB_ENV; Write-Host "ASIO SDK: $($h.Directory.Parent.FullName)" } else { Write-Warning "no ASIO SDK: the host is built without ASIO" }
+
+      - name: Build the plugin host (64-bit and 32-bit)
+        if: needs.changes.outputs.host == 'true'
+        shell: pwsh
+        run: |
+          $fst = if (Test-Path "$env:RUNNER_TEMP/FST") { "$env:RUNNER_TEMP/FST" } else { "" }
+          cmake -S packages/plugin-host -B "$env:RUNNER_TEMP/phbuild" -DAMS_FST_DIR="$fst" -DAMS_ASIO_SDK_DIR="$env:ASIO_SDK"
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          cmake --build "$env:RUNNER_TEMP/phbuild" --config Release --target AMSPluginHost
+          if ($LASTEXITCODE -ne 0) { throw "plugin host build failed" }
+          $exe = Get-ChildItem "$env:RUNNER_TEMP/phbuild" -Recurse -Filter ams-plugin-host.exe | Select-Object -First 1
+          if (-not $exe) { throw "ams-plugin-host.exe not found" }
+          Copy-Item $exe.FullName packages/plugin-host/dist/ams-plugin-host.exe -Force
+          Get-Item packages/plugin-host/dist/ams-plugin-host.exe | Select-Object Name, Length
+          # the 32-bit host for 32-bit plugins (same program, built for x86)
+          cmake -S packages/plugin-host -B "$env:RUNNER_TEMP/phbuild32" -A Win32 -DAMS_FST_DIR="$fst" -DAMS_ASIO_SDK_DIR="$env:ASIO_SDK"
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure (32-bit) failed" }
+          cmake --build "$env:RUNNER_TEMP/phbuild32" --config Release --target AMSPluginHost
+          if ($LASTEXITCODE -ne 0) { throw "32-bit plugin host build failed" }
+          $exe32 = Get-ChildItem "$env:RUNNER_TEMP/phbuild32" -Recurse -Filter ams-plugin-host.exe | Select-Object -First 1
+          if (-not $exe32) { throw "32-bit ams-plugin-host.exe not found" }
+          Copy-Item $exe32.FullName packages/plugin-host/dist/ams-plugin-host32.exe -Force
+          Get-Item packages/plugin-host/dist/ams-plugin-host32.exe | Select-Object Name, Length
+
+      - name: Check the VST2 header layout (diagnostic)
+        if: needs.changes.outputs.host == 'true'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          if (-not (Test-Path "$env:RUNNER_TEMP/FST")) { Write-Host "no FST"; exit 0 }
+          cmake --build "$env:RUNNER_TEMP/phbuild" --config Release --target AMSVst2Abi
+          $abi = Get-ChildItem "$env:RUNNER_TEMP/phbuild" -Recurse -Filter AMSVst2Abi.exe | Select-Object -First 1
+          if ($abi) { & $abi.FullName } else { Write-Warning "AMSVst2Abi.exe not built" }
+
+      - name: Node 22 for the VST2 test (global WebSocket)
+        if: needs.changes.outputs.host == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: VST2 end-to-end test with a real VST2 DLL (#332)
+        if: needs.changes.outputs.host == 'true'
+        shell: pwsh
+        continue-on-error: false
+        run: |
+          if (-not (Test-Path "$env:RUNNER_TEMP/FST")) { Write-Host "no FST"; exit 0 }
+          cmake --build "$env:RUNNER_TEMP/phbuild" --config Release --target AMSTestVst2
+          $dll = Get-ChildItem "$env:RUNNER_TEMP/phbuild" -Recurse -Filter "AMS Test VST2.dll" | Select-Object -First 1
+          if (-not $dll) { throw "test VST2 dll not built" }
+          node packages/plugin-host/test/e2e-vst2.mjs packages/plugin-host/dist/ams-plugin-host.exe $dll.Directory.FullName
+          Write-Host "node exit code: $LASTEXITCODE"
+
+      - name: Build
+        run: pnpm build
+
+  plugin-host:
+    name: Plugin Host (end-to-end test)
+    needs: changes
+    if: needs.changes.outputs.host == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libfreetype-dev libfontconfig1-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev libasound2-dev libgl1-mesa-dev xvfb
+      - name: Build the host and the test plugin
+        run: |
+          cmake -S packages/plugin-host -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DAMS_BUILD_TEST_PLUGIN=ON
+          cmake --build build -j4
+          mkdir -p vst3 && cp -r "build/AMSTestGain_artefacts/Release/VST3/AMS Test Gain.vst3" "build/AMSTestSynth_artefacts/Release/VST3/AMS Test Synth.vst3" "build/AMSTestArp_artefacts/Release/VST3/AMS Test Arp.vst3" vst3/
+      - name: End-to-end test (scan, load, audio, state, editor)
+        run: xvfb-run -a node packages/plugin-host/test/e2e.mjs build/AMSPluginHost_artefacts/Release/ams-plugin-host vst3
+
+  test-server:
+    name: Python Server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install fastapi uvicorn pydantic anthropic openai httpx pytest pytest-asyncio numpy pyyaml
+
+        working-directory: apps/server
+
+      - name: Run tests
+        run: pytest tests/ -v
+        working-directory: apps/server
+        continue-on-error: true
+
+  # ── the Linux side: the plugin host, the unit tests and the AppImage ──────────────────────────
+  # Added with the Linux adaptation. On the runner the prebuilt tooling of electron-builder runs as
+  # it is; on NixOS it does not (no /lib64/ld-linux-x86-64.so.2), which is why this job belongs here.
+  linux-appimage:
+    name: AppImage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v3
+        with:
+          version: 9
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libfreetype-dev libfontconfig1-dev libx11-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev libasound2-dev libgl1-mesa-dev
+
+      - name: Get the free VST2 headers (FST)
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://git.iem.at/zmoelnig/FST.git "$RUNNER_TEMP/FST" || echo "FST not available: the plugin host is built for VST3 only"
+
+      - name: Build the plugin host
+        run: |
+          FST=""
+          [ -d "$RUNNER_TEMP/FST" ] && FST="$RUNNER_TEMP/FST"
+          cmake -S packages/plugin-host -B phbuild -G Ninja -DCMAKE_BUILD_TYPE=Release -DAMS_FST_DIR="$FST"
+          cmake --build phbuild -j4
+          cp "phbuild/AMSPluginHost_artefacts/Release/ams-plugin-host" packages/plugin-host/dist/ams-plugin-host
+          ls -l packages/plugin-host/dist/
+
+      - name: Install Node dependencies
+        run: pnpm install
+
+      - name: Type check
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: pnpm --filter desktop test
+
+      # the backend's own tests, as a real gate (the `test-server` job above still carries
+      # continue-on-error, so a red Python suite used to be invisible)
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Python backend tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r apps/server/requirements-core.txt pytest pytest-asyncio
+          cd apps/server && python -m pytest tests/ -q
+
+      - name: Build the AppImage
+        # electron-builder fetches its AppImage tool from GitHub, which now and then answers with a
+        # download error (status 618): try again a few times before the job fails
+        run: |
+          for i in 1 2 3 4; do
+            pnpm --filter desktop build:linux && exit 0
+            echo "build attempt $i failed, trying again in $((i * 20)) s"; sleep $((i * 20))
+          done
+          exit 1
+
+      - name: Upload the AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIMusicStudio-Linux
+          path: |
+            dist/*.AppImage
+            dist/latest-linux.yml
+          if-no-files-found: error
+          retention-days: 14

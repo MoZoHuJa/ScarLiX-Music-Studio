@@ -1,0 +1,214 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { api, type SampleEntry } from '../../lib/api'
+import { useProjectStore } from '../../stores/project.store'
+import { useAudioStore } from '../../stores/audio.store'
+import { previewSample, stopPreview, previewPosition, seekPreview } from '../../audio/engine'
+import { WaveformSeek } from '../common/WaveformSeek'
+import { importAudioFiles } from '../timeline/Timeline'
+import { tr, trf } from '../../i18n/tr'
+
+const muted: React.CSSProperties = { fontSize: 11, color: 'var(--text-muted)' }
+const chip: React.CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 6, padding: '2px 8px', borderRadius: 12, background: 'var(--bg-elevated)', fontSize: 11, color: 'var(--text-primary)' }
+const base = (p: string): string => p.split(/[\\/]/).filter(Boolean).slice(-2).join(' / ')
+
+// manageFolders=false is the Child Mode Sound Lab (Milestone 3): listening
+// and adding samples to the song only. Adding/removing sample folders and
+// copying into the Library are Parent Mode actions (filesystem access).
+export function SamplesTab({ manageFolders = true }: { manageFolders?: boolean } = {}): React.ReactElement {
+  const projectBpm = useProjectStore((s) => s.project.bpm)
+  const [folders, setFolders] = useState<string[]>([])
+  const [ableton, setAbleton] = useState<string[]>([])
+  const [root, setRoot] = useState<string>('')
+  const [query, setQuery] = useState('')
+  const [nearTempo, setNearTempo] = useState(false)
+  const [items, setItems] = useState<SampleEntry[]>([])
+  const [counts, setCounts] = useState({ total: 0, count: 0 })
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [playing, setPlaying] = useState<string | null>(null)
+  const [playBuf, setPlayBuf] = useState<{ key: string; buf: AudioBuffer } | null>(null)   // for the waveform
+  const [synced, setSynced] = useState(true)
+  const [measured, setMeasured] = useState<Record<string, number | null>>({})
+  const timer = useRef<number | null>(null)
+
+  const loadFolders = useCallback(async () => {
+    try {
+      const r = await api.samples.folders()
+      setFolders(r.folders); setAbleton(r.ableton.filter((a) => !r.folders.includes(a)))
+    } catch (e) { setError((e as Error).message) }
+  }, [])
+  useEffect(() => { void loadFolders(); return () => stopPreview() }, [loadFolders])
+
+  const search = useCallback(async () => {
+    if (!folders.length) { setItems([]); setCounts({ total: 0, count: 0 }); return }
+    setBusy(true)
+    try {
+      const r = await api.samples.search(query, root || undefined, nearTempo ? projectBpm : undefined)
+      setItems(r.items); setCounts({ total: r.total, count: r.count }); setError(null)
+    } catch (e) { setError((e as Error).message) }
+    setBusy(false)
+  }, [folders, query, root, nearTempo, projectBpm])
+
+  // search while typing (after a short pause)
+  useEffect(() => {
+    if (timer.current) window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => void search(), 250)
+    return () => { if (timer.current) window.clearTimeout(timer.current) }
+  }, [search])
+
+  const addFolder = async (path?: string): Promise<void> => {
+    const p = path ?? await window.api.loras.pick('folder')
+    if (!p) return
+    try { const r = await api.samples.addFolder(p); setFolders(r.folders); setAbleton((a) => a.filter((x) => x !== p)); setNotice(null) } catch (e) { setError((e as Error).message) }
+  }
+  const removeFolder = async (p: string): Promise<void> => {
+    try { const r = await api.samples.removeFolder(p); setFolders(r.folders); if (root === p) setRoot('') } catch (e) { setError((e as Error).message) }
+  }
+
+  // the tempo to sync from: guessed from the name, or measured now
+  const tempoOf = async (e: SampleEntry): Promise<number | null> => {
+    if (e.bpm) return e.bpm
+    if (e.path in measured) return measured[e.path]
+    try {
+      const r = await api.samples.analyze(e.path)
+      setMeasured((m) => ({ ...m, [e.path]: r.bpm }))
+      return r.bpm
+    } catch (err) { setError((err as Error).message); return null }
+  }
+
+  const detect = async (e: SampleEntry): Promise<void> => {
+    setError(null); setNotice(`Measuring the tempo of “${e.name}”…`)
+    const t = await tempoOf(e)
+    setNotice(t ? `“${e.name}”: about ${t} BPM (measured; double-check by ear: it can be half or double).` : `“${e.name}” has no clear tempo (probably a one-shot).`)
+  }
+
+  const play = async (e: SampleEntry): Promise<void> => {
+    if (playing === e.path) { stopPreview(); setPlaying(null); return }
+    setError(null)
+    try {
+      const bpm = synced ? await tempoOf(e) : null
+      const r = await previewSample(e.path, bpm ?? undefined)
+      if (!r) { setError(tr('This file cannot be played.')); return }
+      setPlaying(e.path)
+      setPlayBuf({ key: `${e.path}|${bpm ?? 'as-is'}`, buf: r.buffer })
+      void r.ended.then(() => setPlaying((p) => (p === e.path ? null : p)))
+    } catch (err) { setError((err as Error).message) }
+  }
+
+  // a copy in the library (My tracks): searchable, taggable, exportable, independent of the sample folder
+  const toLibrary = async (e: SampleEntry): Promise<void> => {
+    setError(null)
+    try {
+      const bpm = await tempoOf(e)
+      await api.library.importFile(e.path, e.name, 'import', bpm ?? null)
+      setNotice(`“${e.name}” was copied into the Library (My tracks).`)
+    } catch (err) { setError((err as Error).message) }
+  }
+
+  const add = async (e: SampleEntry, sync: boolean): Promise<void> => {
+    setError(null)
+    const bpm = sync ? await tempoOf(e) : null
+    if (sync && !bpm) { setNotice(trf('No tempo found for “{name}”: it was added without syncing.', { name: e.name })) }
+    const problems = await importAudioFiles([e.path], {
+      // always a track of its own (the selected one kept collecting every sample before)
+      startBeat: useAudioStore.getState().currentBeat,
+      warpBpm: sync && bpm ? bpm : undefined,
+      noBeatMatch: !sync                                     // “Add as is” means: leave it alone
+    })
+    if (problems.length) { setError(problems.join(' ')); return }
+    const tracks = useProjectStore.getState().project.tracks
+    const track = tracks[tracks.length - 1]
+    if (track) useProjectStore.getState().updateTrack(track.id, { name: e.name })
+    setNotice(sync && bpm ? trf('“{name}” was added and synced from {from} to {to} BPM.', { name: e.name, from: Math.round(bpm), to: projectBpm }) : trf('“{name}” was added.', { name: e.name }))
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={muted}>
+        {manageFolders
+          ? <>{tr('Point the app at any sample folders, for example your')} <b>{tr('Ableton Live library')}</b>{tr('. Nothing is copied: the files stay where they are.')}</>
+          : <>{tr('Listen to a sound, then add it to your song. A grown-up adds sample folders in Parent Mode.')}</>}
+        <b> {tr('Add synced')}</b> {tr('stretches a loop to the project tempo without changing its pitch; one-shots are inserted unchanged.')}
+      </div>
+
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+        {folders.map((f) => (
+          <span key={f} style={{ ...chip, outline: root === f ? '1px solid var(--accent)' : 'none', cursor: 'pointer' }} title={f} onClick={() => setRoot(root === f ? '' : f)}>
+            {base(f)}
+            {manageFolders && <span style={{ color: 'var(--text-muted)' }} title={tr('Remove this folder from the list (files stay)')} onClick={(e) => { e.stopPropagation(); void removeFolder(f) }}>×</span>}
+          </span>
+        ))}
+        {manageFolders && <button className="btn btn-ghost" style={{ fontSize: 11 }} onClick={() => void addFolder()}>{tr('Add folder…')}</button>}
+      </div>
+
+      {manageFolders && ableton.length > 0 && (
+        <div style={{ border: '1px solid var(--border-mid)', borderRadius: 8, padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-primary)' }}>{tr('Ableton Live found on this computer')}</div>
+          {ableton.map((a) => (
+            <div key={a} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <span style={{ ...muted, fontFamily: 'monospace', flex: 1, wordBreak: 'break-all' }}>{a}</span>
+              <button className="btn btn-primary" style={{ fontSize: 11 }} onClick={() => void addFolder(a)}>{tr('Use this library')}</button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {folders.length === 0 && (ableton.length === 0 || !manageFolders) && (
+        <div style={{ ...muted, border: '1px dashed var(--border-mid)', borderRadius: 10, padding: 20, lineHeight: 1.7 }}>
+          {manageFolders
+            ? <>{tr('No sample folder yet. Press')} <b>{tr('Add folder…')}</b> {tr('and choose, for example, the')} <i>{tr('Samples')}</i> {tr('folder of your Ableton User Library\n          (usually in Documents\\Ableton\\User Library\\Samples) or of a pack.')}</>
+            : <>{tr('No sounds yet. Ask a grown-up to add a sample folder in Parent Mode, then come back here.')}</>}
+        </div>
+      )}
+
+      {folders.length > 0 && (
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tr('Search name or folder, e.g. kick, bass loop, 128…')} style={{ width: 300 }} />
+          <label style={{ ...muted, display: 'flex', gap: 4, alignItems: 'center' }}>
+            <input type="checkbox" checked={nearTempo} onChange={(e) => setNearTempo(e.target.checked)} /> {tr('Only near')} {projectBpm} BPM
+          </label>
+          <label style={{ ...muted, display: 'flex', gap: 4, alignItems: 'center' }}>
+            <input type="checkbox" checked={synced} onChange={(e) => setSynced(e.target.checked)} /> {tr('Preview at project tempo')}
+          </label>
+          <span style={{ flex: 1 }} />
+          <span style={muted}>{busy ? tr('Searching…') : `${counts.count} of ${counts.total} files${counts.count > items.length ? ` (first ${items.length})` : ''}`}</span>
+        </div>
+      )}
+
+      {error && <div style={{ color: 'var(--red)', fontSize: 12 }}>{error}</div>}
+      {notice && <div style={{ color: 'var(--green)', fontSize: 12 }}>{notice}</div>}
+
+      {items.map((e) => {
+        const tempo = e.bpm ?? measured[e.path] ?? null
+        return (
+          <div key={e.path} style={{ background: 'var(--bg-panel)', border: `1px solid ${playing === e.path ? 'var(--accent)' : 'var(--border-mid)'}`, borderRadius: 8, padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+            <button className="btn btn-primary" style={{ width: 30, height: 30, borderRadius: 15, padding: 0, justifyContent: 'center' }} onClick={() => void play(e)} title={playing === e.path ? tr('Stop') : tr('Play')}>
+              {playing === e.path ? '■' : '▶'}
+            </button>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{e.name}</div>
+              <div style={{ ...muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={e.path}>{e.folder || base(e.root)}</div>
+            </div>
+            {tempo ? (
+              <span style={chip} title={e.bpm ? tr('Tempo from the name') : tr('Tempo measured')}>{Math.round(tempo)} BPM</span>
+            ) : (
+              <button className="btn btn-ghost" style={{ fontSize: 10 }} onClick={() => void detect(e)} title={tr('Measure the tempo')}>{tr('BPM?')}</button>
+            )}
+            <button className="btn btn-primary" style={{ fontSize: 11 }} onClick={() => void add(e, true)}
+              title={trf('Into the Studio at the playhead, stretched to the project tempo ({bpm} BPM) without changing the pitch', { bpm: projectBpm })}>{tr('Studio: synced')}</button>
+            <button className="btn btn-ghost" style={{ fontSize: 11 }} onClick={() => void add(e, false)}
+              title={tr('Into the Studio at the playhead, exactly as the file is (no stretching)')}>{tr('Studio: as is')}</button>
+            {manageFolders && <button className="btn btn-ghost" style={{ fontSize: 11 }} onClick={() => void toLibrary(e)}
+              title={tr('Copy into the Library (My tracks): searchable, with tags, exportable')}>{tr('+ Library')}</button>}
+          </div>
+          {playing === e.path && playBuf && (
+            <WaveformSeek fileKey={playBuf.key} buffers={[playBuf.buf]} position={previewPosition} onSeek={seekPreview} />
+          )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}

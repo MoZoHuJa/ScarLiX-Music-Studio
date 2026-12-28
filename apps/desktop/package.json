@@ -156,6 +156,7 @@
       "packageCategory": "sound",
       "priority": "optional",
       "packageName": "scarlix-music-studio"
-    }
+    },
+    "detectUpdateChannel": false
   }
 }

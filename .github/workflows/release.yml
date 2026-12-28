@@ -149,6 +149,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Build portable Windows package
+        shell: pwsh
+        run: |
+          pnpm --filter desktop exec electron-builder --win portable --publish never --config.directories.output=../../dist-portable --config.win.signAndEditExecutable=false
+          Compress-Archive -Path "dist-portable/win-unpacked/*" -DestinationPath "dist/ScarLiXMusicStudio-Portable-${{ needs.decide.outputs.version }}.zip" -CompressionLevel Fastest -Force
+
       - name: List dist
         run: Get-ChildItem dist -Recurse | Select-Object FullName
         shell: pwsh
@@ -217,11 +223,58 @@ jobs:
           files: |
             dist/*.exe
             dist/*.exe.blockmap
+            dist/ScarLiXMusicStudio-Portable-*.zip
             dist/latest.yml
           draft: false
           prerelease: false
           make_latest: true
           body_path: release-notes.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+
+  # Android companion APK is added to the same GitHub release as the desktop packages.
+  build-android:
+    name: Android Companion APK
+    needs: [decide, build-windows]
+    if: needs.decide.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 34
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        working-directory: apps/companion-android
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Name release APK
+        shell: bash
+        run: cp apps/companion-android/app/build/outputs/apk/debug/app-debug.apk "ScarLiXCompanion-${{ needs.decide.outputs.version }}.apk"
+
+      - name: Add Android APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ format('v{0}', needs.decide.outputs.version) }}
+          files: ScarLiXCompanion-${{ needs.decide.outputs.version }}.apk
+          draft: false
+          prerelease: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

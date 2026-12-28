@@ -12,8 +12,10 @@
     "build:linux": "electron-vite build && electron-builder --linux AppImage --publish never",
     "preview": "electron-vite preview",
     "preview:browser": "vite --config vite.browser.config.ts",
-    "test": "esbuild tests/studio.test.ts --bundle --platform=node --outfile=out/tests/studio.cjs --log-level=warning && node out/tests/studio.cjs",
-    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p src/renderer/tsconfig.json"
+    "test": "pnpm exec esbuild tests/studio.test.ts --bundle --platform=node --outfile=out/tests/studio.cjs --log-level=warning && node out/tests/studio.cjs",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p src/renderer/tsconfig.json",
+    "build:installer:stable": "electron-vite build && electron-builder --win nsis --publish never --config.directories.output=../../dist-release --config.win.signAndEditExecutable=false",
+    "build:portable": "electron-vite build && electron-builder --win portable --publish never --config.directories.output=../../dist-release --config.win.signAndEditExecutable=false"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.30.0",
@@ -109,7 +111,7 @@
       "icon": "resources/icon.ico",
       "requestedExecutionLevel": "asInvoker",
       "artifactName": "ScarLiXMusicStudio-Setup-${version}.${ext}",
-      "signAndEditExecutable": true
+      "signAndEditExecutable": false
     },
     "nsis": {
       "oneClick": false,

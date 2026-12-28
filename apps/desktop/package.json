@@ -157,6 +157,13 @@
       "priority": "optional",
       "packageName": "scarlix-music-studio"
     },
-    "detectUpdateChannel": false
+    "detectUpdateChannel": false,
+    "publish": {
+      "provider": "github",
+      "owner": "MoZoHuJa",
+      "repo": "ScarLiX-Music-Studio",
+      "releaseType": "prerelease",
+      "channel": "alpha"
+    }
   }
 }

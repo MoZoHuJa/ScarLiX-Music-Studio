@@ -1,6 +1,6 @@
 {
   "name": "desktop",
-  "version": "0.7.0",
+  "version": "0.7.1-gen0-alpha.1",
   "description": "ScarLiX Music Studio - child-friendly music studio with Parent Mode, a GPL-3.0 derivative of AI Music Studio",
   "homepage": "https://github.com/pierrecinema/ai-music-studio",
   "author": "pierrecinema",
@@ -159,4 +159,3 @@
     }
   }
 }
-

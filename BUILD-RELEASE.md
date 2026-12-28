@@ -5,6 +5,7 @@ This branch contains the build-stability fixes used to produce the verified Wind
 ## Windows fixes
 
 - The desktop test command now invokes the workspace-local `esbuild` via `pnpm exec`.
+- `esbuild@0.21.5` is now declared directly in `apps/desktop/devDependencies`; it is no longer assumed to be available transitively through Vite.
 - Windows NSIS packaging disables `signAndEditExecutable`. This avoids the access-denied failure seen when electron-builder tries to rewrite Electron binaries in a managed Windows environment.
 - Added reproducible scripts:
   - `pnpm --filter desktop build:installer:stable`
@@ -25,6 +26,7 @@ This branch contains the build-stability fixes used to produce the verified Wind
 
 ```powershell
 pnpm install --frozen-lockfile
+pnpm --filter desktop test
 pnpm --filter desktop exec electron-vite build
 pnpm --filter desktop build:installer:stable
 pnpm --filter desktop build:portable
@@ -40,6 +42,15 @@ gradle.bat :app:assembleDebug --no-daemon
 ```
 
 Run the Android command from `apps/companion-android`.
+
+## Test result from the repair session
+
+The desktop test runner now starts correctly and executes the suite. It reported:
+
+- 540 tests passed
+- 3 tests failed
+
+The remaining failures are existing behavioral test failures in plugin-folder path handling and microphone garbage-frame handling; they are separate from the missing-esbuild/build-startup problem and should be addressed in a follow-up test-fix change.
 
 ## Important packaging note
 

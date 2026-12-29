@@ -175,6 +175,7 @@
     "music-studio",
     "gen-0-alpha",
     "android-companion",
-    "android-release-fix"
+    "android-release-fix",
+    "android-release-sdk-fix"
   ]
 }

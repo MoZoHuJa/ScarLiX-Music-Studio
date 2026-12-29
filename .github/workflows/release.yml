@@ -228,7 +228,7 @@ jobs:
             dist/ScarLiXMusicStudio-Portable-*.zip
             dist/latest.yml
           draft: false
-          prerelease: false
+          prerelease: true
           make_latest: true
           body_path: release-notes.md
         env:
@@ -439,5 +439,51 @@ jobs:
             AIMusicStudio-*-mac-arm64.zip
           draft: false
           prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+
+  # Add the Android APK to an already-created Gen-0 Alpha release when the release tag exists.
+  add-android-to-existing-gen0:
+    name: Add Android APK to Gen-0 Alpha release
+    needs: decide
+    if: needs.decide.outputs.version == '0.7.1-gen0-alpha.1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 34
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        working-directory: apps/companion-android
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Name release APK
+        shell: bash
+        run: cp apps/companion-android/app/build/outputs/apk/debug/app-debug.apk "ScarLiXCompanion-${{ needs.decide.outputs.version }}.apk"
+
+      - name: Add Android APK to existing GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ format('v{0}', needs.decide.outputs.version) }}
+          files: ScarLiXCompanion-${{ needs.decide.outputs.version }}.apk
+          draft: false
+          prerelease: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -123,8 +123,8 @@ jobs:
           if ($h) { "ASIO_SDK=$($h.Directory.Parent.FullName)" | Out-File -Append $env:GITHUB_ENV; Write-Host "ASIO SDK: $($h.Directory.Parent.FullName)" } else { Write-Warning "no ASIO SDK: the host is built without ASIO" }
 
       - name: Build the plugin host (64-bit and 32-bit)
-        # Optional enhancement: a plugin-host failure must not block the core Gen-0 release packages.
-        continue-on-error: true
+        # Deferred for Gen-0 Alpha: the core release packages do not require the optional VST host.
+        if: ${{ false }}
         shell: pwsh
         run: |
           $fst = if (Test-Path "$env:RUNNER_TEMP/FST") { "$env:RUNNER_TEMP/FST" } else { "" }
